@@ -1,5 +1,12 @@
 import { getActiveNetworkId } from "./network";
-import { API_BASE } from "./config";
+import { requireApiBase } from "./config";
+
+/** Read an error message from either the shared object shape or a plain string. */
+export function backendErrorMessage(body, fallback) {
+  if (typeof body?.error === "string") return body.error;
+  if (typeof body?.error?.message === "string") return body.error.message;
+  return fallback;
+}
 
 /**
  * Build the network query parameter for backend calls.
@@ -21,8 +28,10 @@ export function networkParam(networkOrOptions) {
   return null;
 }
 
-export async function fetchNetworkInfo() {
-  const res = await fetch(`${API_BASE}/api/network`);
+/** Network configuration for `network`, or for the server's own when omitted. */
+export async function fetchNetworkInfo(network) {
+  const query = network ? `?${new URLSearchParams({ network })}` : "";
+  const res = await fetch(`${requireApiBase()}/api/network${query}`);
   if (!res.ok) throw new Error("Backend network endpoint failed");
   const data = await res.json();
   if (data && typeof data === "object") data.arrivedAt = Date.now();
@@ -32,19 +41,19 @@ export async function fetchNetworkInfo() {
 /** Read the configured registry and the viewer's nickname from the backend. */
 export async function fetchRegistryViaApi(contractId, viewerAddress, network) {
   const query = new URLSearchParams({ network });
-  const res = await fetch(`${API_BASE}/api/registry?${query}`);
+  const res = await fetch(`${requireApiBase()}/api/registry?${query}`);
   const state = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(state.error || "Registry fetch failed");
+  if (!res.ok) throw new Error(backendErrorMessage(state, "Registry fetch failed"));
   if (state.contractId !== contractId) throw new Error("Backend serves another contract");
 
   let builder = null;
   if (viewerAddress) {
     const builderRes = await fetch(
-      `${API_BASE}/api/registry/builders/${encodeURIComponent(viewerAddress)}?${query}`
+      `${requireApiBase()}/api/registry/builders/${encodeURIComponent(viewerAddress)}?${query}`
     );
     if (builderRes.status !== 404) {
       const row = await builderRes.json().catch(() => ({}));
-      if (!builderRes.ok) throw new Error(row.error || "Builder fetch failed");
+      if (!builderRes.ok) throw new Error(backendErrorMessage(row, "Builder fetch failed"));
       builder = row.name;
     }
   }
@@ -60,31 +69,31 @@ export async function fetchRegistryViaApi(contractId, viewerAddress, network) {
 }
 
 export async function fetchHealth() {
-  const res = await fetch(`${API_BASE}/health`);
+  const res = await fetch(`${requireApiBase()}/health`);
   if (!res.ok) throw new Error("Backend health check failed");
   return res.json();
 }
 
 /** Open a short lived wallet session and submit an already signed inner envelope. */
 export async function requestSponsoredFeeBump(publicKey, innerXdr, network, signChallenge, { submit = true } = {}) {
-  const challengeResponse = await fetch(`${API_BASE}/api/sponsor/challenge/${encodeURIComponent(publicKey)}`);
+  const challengeResponse = await fetch(`${requireApiBase()}/api/sponsor/challenge/${encodeURIComponent(publicKey)}`);
   const challenge = await challengeResponse.json().catch(() => ({}));
-  if (!challengeResponse.ok) throw new Error(challenge.error || "Sponsorship is unavailable.");
+  if (!challengeResponse.ok) throw new Error(backendErrorMessage(challenge, "Sponsorship is unavailable."));
   const signedChallenge = await signChallenge(challenge.xdr);
-  const sessionResponse = await fetch(`${API_BASE}/api/sponsor/session`, {
+  const sessionResponse = await fetch(`${requireApiBase()}/api/sponsor/session`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id: challenge.id, xdr: signedChallenge }),
   });
   const session = await sessionResponse.json().catch(() => ({}));
-  if (!sessionResponse.ok) throw new Error(session.error || "Could not open a sponsor session.");
-  const response = await fetch(`${API_BASE}/api/sponsor/fee-bump`, {
+  if (!sessionResponse.ok) throw new Error(backendErrorMessage(session, "Could not open a sponsor session."));
+  const response = await fetch(`${requireApiBase()}/api/sponsor/fee-bump`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.token}` },
     body: JSON.stringify({ innerXdr, network, submit }),
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const error = new Error(data.error || "Sponsor refused the transaction.");
+    const error = new Error(backendErrorMessage(data, "Sponsor refused the transaction."));
     error.rule = data.rule;
     throw error;
   }
@@ -105,14 +114,144 @@ export async function fetchAccountViaApi(publicKey, network, options = {}) {
   const params = new URLSearchParams();
   if (network != null) params.set("network", network);
 
-  const url = `${API_BASE}/api/account/${publicKey}` +
+  const url = `${requireApiBase()}/api/account/${publicKey}` +
     (params.toString() ? `?${params.toString()}` : "");
   const res = options.signal
     ? await fetch(url, { signal: options.signal })
     : await fetch(url);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || "Account fetch failed");
+  if (!res.ok) throw new Error(backendErrorMessage(data, "Account fetch failed"));
   if (data && typeof data === "object") data.arrivedAt = Date.now();
+  return data;
+}
+
+export async function fetchAccountsViaApi(addresses, network, options = {}) {
+  const unique = [...new Set(addresses)];
+  if (unique.length > 20) throw new Error("Watch at most 20 accounts at a time.");
+  const params = new URLSearchParams({ addresses: unique.join(",") });
+  if (network != null) params.set("network", network);
+
+  const response = await fetch(`${requireApiBase()}/api/accounts?${params}`, {
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  if (response.status === 404 || response.status === 405) {
+    return Promise.all(unique.map(async (address) => {
+      try {
+        return { address, account: await fetchAccountViaApi(address, network, options), error: null };
+      } catch (error) {
+        if (error?.name === "AbortError") throw error;
+        return { address, account: null, error: error.message || "Account read failed" };
+      }
+    }));
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(backendErrorMessage(data, "Batch account fetch failed"));
+  if (!Array.isArray(data.results)) throw new Error("Batch account response is invalid");
+  return data.results;
+}
+
+export async function fetchAccountsViaHorizon(addresses, horizonUrl, options = {}) {
+  const unique = [...new Set(addresses)];
+  if (unique.length > 20) throw new Error("Watch at most 20 accounts at a time.");
+  const base = String(horizonUrl || "").replace(/\/+$/, "");
+  if (!base) throw new Error("A Horizon URL is required to read watched accounts.");
+
+  return Promise.all(unique.map(async (address) => {
+    try {
+      const response = await fetch(`${base}/accounts/${encodeURIComponent(address)}`, {
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return {
+          address,
+          account: null,
+          error: {
+            code: response.status === 404 ? "account_not_found" : "horizon_error",
+            message: data.detail || data.title || `Horizon account read failed (${response.status}).`,
+          },
+        };
+      }
+
+      const balances = (Array.isArray(data.balances) ? data.balances : []).map((balance) => {
+        if (balance.asset_type === "native") {
+          return {
+            key: "native",
+            code: "XLM",
+            issuer: null,
+            balance: balance.balance,
+            isNative: true,
+          };
+        }
+        if (balance.asset_type === "liquidity_pool_shares") {
+          return {
+            key: `pool:${balance.liquidity_pool_id}`,
+            code: "POOL",
+            issuer: null,
+            balance: balance.balance,
+            isNative: false,
+            isPoolShare: true,
+          };
+        }
+        return {
+          key: `${balance.asset_code}:${balance.asset_issuer}`,
+          code: balance.asset_code,
+          issuer: balance.asset_issuer,
+          balance: balance.balance,
+          isNative: false,
+        };
+      });
+
+      return {
+        address,
+        account: {
+          id: data.account_id || data.id,
+          balances,
+          subentryCount: data.subentry_count ?? 0,
+          signers: data.signers || [],
+          lastModifiedLedger: data.last_modified_ledger ?? null,
+        },
+        error: null,
+      };
+    } catch (error) {
+      if (error?.name === "AbortError") throw error;
+      return {
+        address,
+        account: null,
+        error: { code: "horizon_error", message: error.message || "Horizon account read failed." },
+      };
+    }
+  }));
+}
+
+/**
+ * Read an account's reconstructed balance history from the backend.
+ *
+ * `params` carries `asset`, `from`, `to`, `interval` (`day` or `hour`) and
+ * optional `events`/`includeEvents`. The backend validates every value.
+ */
+export async function fetchBalanceHistory(
+  publicKey,
+  params = {},
+  networkOrOptions = {},
+  options = {}
+) {
+  const network = networkParam(networkOrOptions);
+  const query = new URLSearchParams();
+  if (params.asset != null && params.asset !== "") query.set("asset", String(params.asset));
+  if (params.from != null && params.from !== "") query.set("from", String(params.from));
+  if (params.to != null && params.to !== "") query.set("to", String(params.to));
+  if (params.interval != null && params.interval !== "") query.set("interval", String(params.interval));
+  if (params.events === true || params.includeEvents === true) query.set("events", "true");
+  if (network != null) query.set("network", network);
+
+  const url = `${requireApiBase()}/api/account/${publicKey}/balance-history` +
+    (query.toString() ? `?${query.toString()}` : "");
+  const res = options.signal
+    ? await fetch(url, { signal: options.signal })
+    : await fetch(url);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(backendErrorMessage(data, "Balance history fetch failed"));
   return data;
 }
 
@@ -123,12 +262,12 @@ export async function fetchPaymentsViaApi(publicKey, limit = 15, cursor, network
   if (cursor) params.set("cursor", cursor);
   if (network != null) params.set("network", network);
 
-  const url = `${API_BASE}/api/payments/${publicKey}?${params.toString()}`;
+  const url = `${requireApiBase()}/api/payments/${publicKey}?${params.toString()}`;
   const res = options.signal
     ? await fetch(url, { signal: options.signal })
     : await fetch(url);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || "Payments fetch failed");
+  if (!res.ok) throw new Error(backendErrorMessage(data, "Payments fetch failed"));
   return { records: data.records || [], nextCursor: data.nextCursor ?? null };
 }
 
